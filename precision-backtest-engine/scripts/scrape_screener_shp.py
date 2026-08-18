@@ -3,18 +3,32 @@ import re
 import time
 import json
 import csv
+import threading
 import pandas as pd
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).parent.parent
 
+DEFAULT_QUARTERS = ['Dec 2025', 'Mar 2026']
+
+
+def qtr_id(quarter_label):
+    """'Jun 2026' -> 'Jun_2026' (used for file naming)."""
+    return quarter_label.replace(' ', '_').replace('-', '_')
+
+
+def qtr_key(quarter_label):
+    """'Jun 2026' -> 'Jun-2026' (the quarter format stored in the database)."""
+    return quarter_label.replace(' ', '-')
+
+
 class ScreenerSHPScraper:
-    def __init__(self):
+    def __init__(self, target_quarters=None):
         self.session = requests.Session()
         self.session.headers.update({
             'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         })
-        self.target_quarters = ['Dec 2025', 'Mar 2026']
+        self.target_quarters = list(target_quarters) if target_quarters else list(DEFAULT_QUARTERS)
 
     def scrape_company(self, code, retries=3):
         url = f"https://www.screener.in/company/{code}/"
@@ -73,25 +87,27 @@ class ScreenerSHPScraper:
                 time.sleep(2)
         return None
 
-    def run(self, input_json_files, max_workers=2):
+    def run(self, input_json_files, max_workers=2, out_file=None):
         import concurrent.futures
-        
-        fix_file = REPO_ROOT / 'database/screener_shp_fixes.csv'
+
+        fix_file = Path(out_file) if out_file else REPO_ROOT / 'database/screener_shp_fixes.csv'
+        self.fix_file = fix_file
         existing_keys = set()
         if fix_file.exists():
             df_old = pd.read_csv(fix_file)
             for _, r in df_old.iterrows():
                 existing_keys.add(f"{r['isin']}_{r['quarter']}")
-        
+
         to_scrape = {} # code -> isin -> quarters
         for file_path in input_json_files:
             with open(file_path) as f:
                 data = json.load(f)
             q_label = data.get('quarter', '')
             if not q_label:
-                file_name = str(file_path)
-                if 'Mar_2026' in file_name: q_label = 'Mar 2026'
-                elif 'Dec_2025' in file_name: q_label = 'Dec 2025'
+                # Fall back to the quarter encoded in the filename, e.g. bse_missing_Jun_2026.json
+                m = re.search(r'([A-Z][a-z]{2})[_-](\d{4})', str(file_path))
+                if m:
+                    q_label = f"{m.group(1)} {m.group(2)}"
             for stock in data['stocks']:
                 code, isin = stock['bse_code'], stock['isin']
                 if f"{isin}_{q_label.replace(' ', '-')}" in existing_keys: continue
@@ -104,9 +120,13 @@ class ScreenerSHPScraper:
         all_results = pd.read_csv(fix_file).to_dict('records') if fix_file.exists() else []
         count = 0
         
+        # One scraper (and therefore one keep-alive session) per worker thread
+        local = threading.local()
+
         def process_one(code):
-            scraper_worker = ScreenerSHPScraper()
-            shp_data = scraper_worker.scrape_company(code)
+            if not hasattr(local, 'scraper'):
+                local.scraper = ScreenerSHPScraper(self.target_quarters)
+            shp_data = local.scraper.scrape_company(code)
             res = []
             if shp_data:
                 for q in to_scrape[code]['quarters']:
@@ -143,11 +163,12 @@ class ScreenerSHPScraper:
     def save_results(self, results):
         if not results:
             return
+        out = getattr(self, 'fix_file', REPO_ROOT / 'database/screener_shp_fixes.csv')
         df = pd.DataFrame(results)
-        df.to_csv(REPO_ROOT / 'database/screener_shp_fixes.csv', index=False)
+        df.to_csv(out, index=False)
 
-def apply_fixes():
-    fix_file = REPO_ROOT / 'database/screener_shp_fixes.csv'
+def apply_fixes(fix_file=None):
+    fix_file = Path(fix_file) if fix_file else REPO_ROOT / 'database/screener_shp_fixes.csv'
     if not fix_file.exists():
         print("No fix file found.")
         return
@@ -201,15 +222,74 @@ def apply_fixes():
     sh.to_parquet(sh_parquet, index=False)
     print(f"Updated {updated_count} rows and added {added_count} new rows in shareholding database.")
 
+def build_input(quarter_label, out_path=None, only_missing=True):
+    """Write the bse_missing_<Qtr>.json work list for a quarter.
+
+    Universe = every stock in master_identifiers that has a BSE code. When
+    only_missing is set, stocks that already carry that quarter in the
+    shareholding database are dropped.
+    """
+    out_path = Path(out_path) if out_path else REPO_ROOT / f'database/bse_missing_{qtr_id(quarter_label)}.json'
+
+    mi = pd.read_parquet(REPO_ROOT / 'database/master_identifiers.parquet')
+    mi = mi[mi['bse_code'].notna()].drop_duplicates('isin')
+
+    skip = set()
+    if only_missing:
+        sh = pd.read_parquet(REPO_ROOT / 'database/shareholding_patterns.parquet')
+        skip = set(sh.loc[sh['quarter'] == qtr_key(quarter_label), 'isin'])
+
+    stocks = [
+        {'isin': r['isin'], 'bse_code': str(int(r['bse_code']))}
+        for _, r in mi.iterrows()
+        if r['isin'] not in skip
+    ]
+
+    payload = {'qtrid': qtr_id(quarter_label), 'quarter': quarter_label, 'stocks': stocks}
+    with open(out_path, 'w') as f:
+        json.dump(payload, f)
+
+    print(f"{quarter_label}: {len(mi)} BSE-coded stocks, {len(skip)} already present, "
+          f"{len(stocks)} to scrape -> {out_path}")
+    return out_path
+
+
 if __name__ == "__main__":
-    import sys
-    scraper = ScreenerSHPScraper()
-    # If running with --apply, just apply existing fixes
-    if len(sys.argv) > 1 and sys.argv[1] == '--apply':
-        apply_fixes()
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Scrape quarterly shareholding data from screener.in")
+    ap.add_argument('--quarter', action='append', default=None,
+                    help="Quarter to scrape, screener-style, e.g. 'Jun 2026'. Repeatable.")
+    ap.add_argument('--input', action='append', default=None,
+                    help="Work-list JSON. Defaults to database/bse_missing_<Qtr>.json per quarter.")
+    ap.add_argument('--out', default=None,
+                    help="Results CSV. Defaults to database/screener_shp_<Qtr>.csv.")
+    ap.add_argument('--build-input', action='store_true',
+                    help="(Re)generate the work-list JSON from master_identifiers first.")
+    ap.add_argument('--rescrape-existing', action='store_true',
+                    help="With --build-input, include stocks that already have the quarter.")
+    ap.add_argument('--workers', type=int, default=3)
+    ap.add_argument('--apply', action='store_true',
+                    help="Merge an already-scraped results CSV into the parquet and exit.")
+    ap.add_argument('--no-apply', action='store_true',
+                    help="Scrape only; do not touch shareholding_patterns.parquet.")
+    args = ap.parse_args()
+
+    quarters = args.quarter or DEFAULT_QUARTERS
+    out_file = args.out or (REPO_ROOT / f'database/screener_shp_{qtr_id(quarters[0])}.csv'
+                            if args.quarter else REPO_ROOT / 'database/screener_shp_fixes.csv')
+
+    if args.apply:
+        apply_fixes(out_file)
     else:
-        scraper.run([
-            REPO_ROOT / 'database/bse_missing_Dec_2025_v2.json',
-            REPO_ROOT / 'database/bse_missing_Mar_2026.json',
-        ], max_workers=3)
-        apply_fixes()
+        if args.build_input:
+            inputs = [build_input(q, only_missing=not args.rescrape_existing) for q in quarters]
+        elif args.input:
+            inputs = [Path(p) for p in args.input]
+        else:
+            inputs = [REPO_ROOT / f'database/bse_missing_{qtr_id(q)}.json' for q in quarters]
+
+        scraper = ScreenerSHPScraper(quarters)
+        scraper.run(inputs, max_workers=args.workers, out_file=out_file)
+        if not args.no_apply:
+            apply_fixes(out_file)
