@@ -50,6 +50,11 @@ Thumbs.db
 **/*Comparison_Report.xlsx
 **/~$*.xlsx
 
+# Secrets — Dhan API tokens are live trading credentials
+.env
+**/.env
+!**/.env.example
+
 # Logs
 *.log
 

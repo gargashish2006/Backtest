@@ -12,27 +12,18 @@ Classification uses outputs/dhan_price_comparison.csv produced by the compare_pr
 scripts. A ratio is "clean" if it lies within 2% of a standard corporate-action fraction
 (1/10, 1/5, 1/4, 1/3, 1/2, 2/3, 3/4, 2, 3, 4, 5, 10).
 """
-import requests
+import argparse
+import sys
 import pandas as pd
 import numpy as np
-from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
-REPO_ROOT    = Path(__file__).parent.parent
-CLIENT_ID    = "1109467957"
-ACCESS_TOKEN = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.eyJpc3MiOiJkaGFuIiwicGFydG5lcklkIjoiIiwiZXhwIjoxNzc4NjY4NDgwLCJpYXQiOjE3Nzg1ODIwODAsInRva2VuQ29uc3VtZXJUeXBlIjoiU0VMRiIsIndlYmhvb2tVcmwiOiIiLCJkaGFuQ2xpZW50SWQiOiIxMTA5NDY3OTU3In0.EnORSNqpzewl8XfMMAfoS5dQub8Hf9zgn-mNb_7oPwygdJnET2qEknxOShxglLVJ8bDSxFgq9S5retWwPxR7KA"
+from dhan_config import (HEADERS, REPO_ROOT, SCRIP_MASTER_URL, URL,
+                         make_session, post_json, preflight, require_credentials,
+                         set_rate_limit)
 
-INCREMENTAL_FROM = "2026-03-06"
-INCREMENTAL_TO   = "2026-05-12"
-FULL_FROM        = "2017-01-01"
-FULL_TO          = "2026-05-12"
-
-URL     = "https://api.dhan.co/v2/charts/historical"
-HEADERS = {"client-id": CLIENT_ID, "access-token": ACCESS_TOKEN,
-           "Accept": "application/json", "Content-Type": "application/json"}
+FULL_FROM = "2017-01-01"
 
 PRICE_PATH = REPO_ROOT / "database/price_data.parquet"
 COMP_PATH  = REPO_ROOT / "outputs/dhan_price_comparison.csv"
@@ -43,6 +34,19 @@ CLEAN_FRACTIONS = [
     5/4, 4/3, 3/2, 2.0, 5/2, 3.0, 4.0, 5.0, 8.0, 10.0,
 ]
 CLEAN_TOL = 0.02   # 2% tolerance for matching a standard fraction
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--from-date", required=True,
+                   help="YYYY-MM-DD — first new date to append (day after stored max)")
+    p.add_argument("--to-date", required=True, help="YYYY-MM-DD — last date to fetch")
+    p.add_argument("--dry-run", action="store_true",
+                   help="Fetch and report, but do not overwrite price_data.parquet")
+    p.add_argument("--workers", type=int, default=4, help="Concurrent requests (default: 4)")
+    p.add_argument("--rps", type=float, default=3.0,
+                   help="Requests per second, globally rate-limited (default: 3)")
+    return p.parse_args()
 
 
 # ---------------------------------------------------------------------------
@@ -57,20 +61,10 @@ def is_clean_ratio(ratio):
     return False
 
 
-def make_session():
-    s = requests.Session()
-    retry = Retry(total=5, backoff_factor=0.5,
-                  status_forcelist=[429, 500, 502, 503, 504],
-                  allowed_methods=["POST"])
-    s.mount("https://", HTTPAdapter(max_retries=retry,
-                                    pool_connections=40, pool_maxsize=40))
-    return s
-
-
 def fetch_ohlcv(session, security_id, exchange_segment, from_date, to_date):
     """Return list of OHLCV dicts or []."""
     try:
-        resp = session.post(URL, headers=HEADERS, json={
+        resp = post_json(session, {
             "securityId":      security_id,
             "exchangeSegment": exchange_segment,
             "instrument":      "EQUITY",
@@ -121,8 +115,7 @@ def fetch_for_isin(session, isin, security_id, exchange_segment, exchange_label,
 def build_security_map(stats_df):
     """isin -> (security_id, exchange_segment, exchange_label). Prefers NSE."""
     print("Downloading Dhan scrip master...")
-    df_map = pd.read_csv("https://images.dhan.co/api-data/api-scrip-master.csv",
-                         low_memory=False)
+    df_map = pd.read_csv(SCRIP_MASTER_URL, low_memory=False)
     df_nse = df_map[(df_map['SEM_EXM_EXCH_ID'] == 'NSE') & (df_map['SEM_SEGMENT'] == 'E')]
     df_bse = df_map[(df_map['SEM_EXM_EXCH_ID'] == 'BSE') & (df_map['SEM_SEGMENT'] == 'E')]
     nse_sym_to_sid = df_nse.set_index('SEM_TRADING_SYMBOL')['SEM_SMST_SECURITY_ID'].to_dict()
@@ -145,7 +138,7 @@ def build_security_map(stats_df):
 # Parallel fetch helper
 # ---------------------------------------------------------------------------
 
-def parallel_fetch(session, jobs, desc, workers=40):
+def parallel_fetch(session, jobs, desc, workers=4):
     """
     jobs: list of (isin, sec_id, seg, exch, from_date, to_date)
     Returns list of all row dicts fetched.
@@ -176,6 +169,13 @@ def parallel_fetch(session, jobs, desc, workers=40):
 # ---------------------------------------------------------------------------
 
 def main():
+    args = parse_args()
+    INCREMENTAL_FROM = args.from_date
+    INCREMENTAL_TO   = args.to_date
+    FULL_TO          = args.to_date
+    require_credentials()
+    preflight()
+
     # ── Load comparison ──────────────────────────────────────────────────────
     # The CSV may have multiple rows per ISIN (NSE + BSE).  Keep the worst-
     # case row (highest pct_diff) so that an ISIN flagged on *any* exchange
@@ -229,7 +229,8 @@ def main():
     existing['date'] = pd.to_datetime(existing['date'])
     print(f"  {len(existing):,} rows, up to {existing['date'].max().date()}")
 
-    session = make_session()
+    set_rate_limit(args.rps)
+    session = make_session(pool=args.workers, retries=8, backoff_factor=1.0)
 
     # ════════════════════════════════════════════════════════════════════════
     # PHASE 1: Safe-append — incremental only
@@ -239,7 +240,7 @@ def main():
     print(f"  Range: {INCREMENTAL_FROM} to {INCREMENTAL_TO}")
 
     safe_jobs = make_jobs(safe_isins, INCREMENTAL_FROM, INCREMENTAL_TO)
-    safe_rows = parallel_fetch(session, safe_jobs, "safe", workers=40)
+    safe_rows = parallel_fetch(session, safe_jobs, "safe", workers=args.workers)
     print(f"  Fetched {len(safe_rows)} rows.")
 
     if safe_rows:
@@ -248,13 +249,12 @@ def main():
         for col in ['open','high','low','close','volume']:
             safe_df[col] = pd.to_numeric(safe_df[col], errors='coerce')
 
-        # Only keep rows strictly after existing last date for each ISIN
+        # Only keep rows strictly after existing last date for each ISIN.
+        # Vectorized on purpose — the earlier groupby().apply() version silently
+        # dropped every new row (see fix_safe_append.py / ANALYSIS_LOG 2026-05-13).
         existing_last = existing.groupby('isin')['date'].max()
-        def keep_new(grp):
-            isin = grp.name  # groupby key is available via .name
-            cutoff = existing_last.get(isin, pd.Timestamp('1900-01-01'))
-            return grp[grp['date'] > cutoff]
-        safe_df = safe_df.groupby('isin', group_keys=False).apply(keep_new)
+        cutoff_map = safe_df['isin'].map(existing_last).fillna(pd.Timestamp('1900-01-01'))
+        safe_df = safe_df[safe_df['date'] > cutoff_map].copy()
         print(f"  After cutoff filter: {len(safe_df)} truly new rows.")
     else:
         safe_df = pd.DataFrame()
@@ -275,11 +275,17 @@ def main():
         ratio_existing.loc[grp_idx, 'high']  = ratio_existing.loc[grp_idx, 'high']  * r
         ratio_existing.loc[grp_idx, 'low']   = ratio_existing.loc[grp_idx, 'low']   * r
         ratio_existing.loc[grp_idx, 'close'] = ratio_existing.loc[grp_idx, 'close'] * r
-    print(f"  Applied ratio to {len(ratio_existing):,} stored rows.")
+        # A split multiplies the share count as it divides the price, so historic
+        # volume must scale by 1/r to stay comparable with post-split volume.
+        # Without this, traded_val (close * volume) — which drives the liquidity
+        # floor in data_handler — is understated by exactly r for these stocks.
+        if r:
+            ratio_existing.loc[grp_idx, 'volume'] = ratio_existing.loc[grp_idx, 'volume'] / r
+    print(f"  Applied ratio to {len(ratio_existing):,} stored rows (OHLC x r, volume / r).")
 
     # Fetch incremental for these ISINs
     ratio_jobs = make_jobs(ratio_isins, INCREMENTAL_FROM, INCREMENTAL_TO)
-    ratio_new_rows = parallel_fetch(session, ratio_jobs, "ratio-incr", workers=30)
+    ratio_new_rows = parallel_fetch(session, ratio_jobs, "ratio-incr", workers=args.workers)
     print(f"  Fetched {len(ratio_new_rows)} incremental rows.")
 
     if ratio_new_rows:
@@ -299,7 +305,7 @@ def main():
         print(f"  Range: {FULL_FROM} to {FULL_TO}")
 
         refetch_jobs = make_jobs(refetch_isins, FULL_FROM, FULL_TO)
-        refetch_rows = parallel_fetch(session, refetch_jobs, "refetch", workers=20)
+        refetch_rows = parallel_fetch(session, refetch_jobs, "refetch", workers=args.workers)
         print(f"  Fetched {len(refetch_rows)} rows.")
 
         if refetch_rows:
@@ -319,8 +325,22 @@ def main():
     print(f"\n{'='*60}")
     print("Assembling final parquet...")
 
+    # A refetch ISIN has its stored history dropped from `base`, so if the
+    # refetch came back empty that stock would disappear from the parquet
+    # entirely. Only surrender the stored history once we actually have
+    # replacement rows in hand.
+    refetched_ok = set(refetch_df['isin'].unique()) if not refetch_df.empty else set()
+    lost = refetch_isins - refetched_ok
+    if lost:
+        print(f"  WARNING: {len(lost)} refetch stocks returned no data — "
+              f"keeping their existing history instead of dropping it:")
+        for isin in sorted(lost):
+            print(f"    {isin}")
+
+    dropped_isins = (ratio_isins | refetched_ok)
+
     # Base: existing rows NOT in any flagged category (safe stocks untouched)
-    base = existing[~existing['isin'].isin(ratio_isins | refetch_isins)].copy()
+    base = existing[~existing['isin'].isin(dropped_isins)].copy()
     print(f"  Base (safe + no-data existing rows): {len(base):,}")
 
     parts = [base]
@@ -367,6 +387,33 @@ def main():
                           .agg(start=('date','min'), end=('date','max'), rows=('date','count')))
         print(f"\n  Sample ratio-adjusted stocks:")
         print(sample_summary.to_string())
+
+    # ── Regression guard ──────────────────────────────────────────────────────
+    # Nothing in this update should reduce coverage. Refuse to write if it does.
+    before = existing.groupby('isin').size()
+    after  = combined.groupby('isin').size()
+    missing_isins = set(before.index) - set(after.index)
+    shrunk = [(i, int(before[i]), int(after[i]))
+              for i in before.index.intersection(after.index)
+              if after[i] < before[i] and i not in refetch_isins]
+
+    print(f"\n  Coverage check: {len(before)} ISINs before, {len(after)} after.")
+    if missing_isins:
+        print(f"  ERROR: {len(missing_isins)} ISINs vanished: {sorted(missing_isins)[:10]}")
+    if shrunk:
+        print(f"  ERROR: {len(shrunk)} ISINs lost rows (first 10): {shrunk[:10]}")
+    if missing_isins or shrunk:
+        sys.exit("Refusing to write — this update would lose data. Nothing changed on disk.")
+
+    if args.dry_run:
+        print("\n[dry-run] price_data.parquet NOT written.")
+        return
+
+    # Back up before overwriting — a bad append is otherwise unrecoverable.
+    backup = PRICE_PATH.with_name(f"price_data_backup_{INCREMENTAL_TO}.parquet")
+    if not backup.exists():
+        existing.to_parquet(backup, index=False)
+        print(f"\n  Backup of previous data -> {backup.name}")
 
     combined.to_parquet(PRICE_PATH, index=False)
     print(f"\nSaved -> {PRICE_PATH}")

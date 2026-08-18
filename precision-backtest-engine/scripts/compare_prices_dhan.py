@@ -5,38 +5,40 @@ Dhan API close for the same date.
 Stocks with |pct_diff| > 0.1% are flagged as likely corporate action affected
 and will need a full re-fetch rather than an incremental append.
 """
-import requests
+import argparse
+import sys
+import numpy as np
 import pandas as pd
-from pathlib import Path
+from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
-REPO_ROOT = Path(__file__).parent.parent
+from dhan_config import (HEADERS, REPO_ROOT, SCRIP_MASTER_URL, URL,
+                         make_session, post_json, preflight, require_credentials,
+                         set_rate_limit)
 
-CLIENT_ID    = "1109467957"
-ACCESS_TOKEN = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.eyJpc3MiOiJkaGFuIiwicGFydG5lcklkIjoiIiwiZXhwIjoxNzc4NTc4MjIxLCJpYXQiOjE3Nzg0OTE4MjEsInRva2VuQ29uc3VtZXJUeXBlIjoiU0VMRiIsIndlYmhvb2tVcmwiOiIiLCJkaGFuQ2xpZW50SWQiOiIxMTA5NDY3OTU3In0.1c8atw5WKdOc2IT1qnoJCbyldNLSuurpAHxczsY9K7XrKj39QHd5qyV2elkdbCMtfi7NTZELDHiArfXMO2d9uQ"
+THRESHOLD      = 0.001   # 0.1%  — same-exchange comparison
+CROSS_EXCH_TOL = 0.03    # 3%    — when forced to compare NSE against BSE
+OUT_CSV        = REPO_ROOT / "outputs/dhan_price_comparison.csv"
 
-CHECK_DATE  = "2026-03-05"
-FETCH_FROM  = "2026-03-03"   # small range — Dhan needs >1 day
-FETCH_TO    = "2026-03-07"
-THRESHOLD   = 0.001   # 0.1%
-OUT_CSV     = REPO_ROOT / "outputs/dhan_price_comparison.csv"
 
-URL     = "https://api.dhan.co/v2/charts/historical"
-HEADERS = {
-    "client-id": CLIENT_ID,
-    "access-token": ACCESS_TOKEN,
-    "Accept": "application/json",
-    "Content-Type": "application/json",
-}
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--check-date", required=True,
+                   help="YYYY-MM-DD — the last date already stored; compared against Dhan")
+    p.add_argument("--workers", type=int, default=4,
+                   help="Concurrent requests (default: 4)")
+    p.add_argument("--rps", type=float, default=3.0,
+                   help="Requests per second, globally rate-limited. Measured raw "
+                        "success: 98%% at 4 rps, 75%% at 6, 47%% at 10. The older "
+                        "engine used 4 rps serialized. (default: 3)")
+    return p.parse_args()
 
 
 def build_security_map(stats_df):
     """Download Dhan scrip master and return ISIN -> list of (security_id, exchange_segment)."""
     print("Downloading Dhan scrip master...")
-    df_map = pd.read_csv("https://images.dhan.co/api-data/api-scrip-master.csv", low_memory=False)
+    df_map = pd.read_csv(SCRIP_MASTER_URL, low_memory=False)
     print(f"  {len(df_map)} records downloaded.")
 
     df_nse = df_map[(df_map['SEM_EXM_EXCH_ID'] == 'NSE') & (df_map['SEM_SEGMENT'] == 'E')]
@@ -62,34 +64,49 @@ def build_security_map(stats_df):
     return jobs
 
 
-def fetch_one(session, isin, security_id, exchange_segment, exchange_label, check_date):
+def fetch_one(session, isin, security_id, exchange_segment, exchange_label,
+              check_date, fetch_from, fetch_to):
     payload = {
         "securityId": security_id,
         "exchangeSegment": exchange_segment,
         "instrument": "EQUITY",
         "expiryCode": 0,
-        "fromDate": FETCH_FROM,
-        "toDate": FETCH_TO,
+        "fromDate": fetch_from,
+        "toDate": fetch_to,
     }
+    base = {'isin': isin, 'exchange': exchange_label, 'dhan_close': None}
     try:
-        resp = session.post(URL, headers=HEADERS, json=payload, timeout=20)
+        resp = post_json(session, payload, timeout=30)
         if resp.status_code != 200:
-            return None
+            # A transport failure is NOT evidence that the stock is absent.
+            # Reporting it as such is what produced fake corporate actions.
+            return {**base, 'status': f'http_{resp.status_code}'}
         j = resp.json()
         closes     = j.get('close', [])
         timestamps = j.get('timestamp', [])
         if not closes or not timestamps:
-            return None
+            return {**base, 'status': 'empty'}
         for ts, c in zip(timestamps, closes):
             dt = pd.to_datetime(ts, unit='s', utc=True).tz_convert('Asia/Kolkata')
             if dt.strftime('%Y-%m-%d') == check_date:
-                return {'isin': isin, 'exchange': exchange_label, 'dhan_close': float(c)}
-        return None
-    except Exception:
-        return None
+                return {'isin': isin, 'exchange': exchange_label,
+                        'dhan_close': float(c), 'status': 'ok'}
+        return {**base, 'status': 'no_bar_on_date'}
+    except Exception as e:
+        return {**base, 'status': f'exc_{type(e).__name__}'}
 
 
 def main():
+    args = parse_args()
+    CHECK_DATE = args.check_date
+    require_credentials()
+    preflight()
+
+    # Dhan needs a range wider than a single day; pad either side of the check date.
+    check_ts   = pd.Timestamp(CHECK_DATE)
+    FETCH_FROM = (check_ts - timedelta(days=3)).strftime('%Y-%m-%d')
+    FETCH_TO   = (check_ts + timedelta(days=3)).strftime('%Y-%m-%d')
+
     # Load stored prices for CHECK_DATE
     print(f"Loading price_data.parquet...")
     price_df = pd.read_parquet(REPO_ROOT / "database/price_data.parquet")
@@ -108,21 +125,21 @@ def main():
     jobs = [(isin, sid, seg, exch) for isin, sid, seg, exch in jobs if isin in stored_isins]
     print(f"  {len(jobs)} fetch jobs for {len(stored_isins)} ISINs.")
 
-    # Fetch from Dhan (parallel)
-    session = requests.Session()
-    retry = Retry(total=4, backoff_factor=0.5,
-                  status_forcelist=[429, 500, 502, 503, 504],
-                  allowed_methods=["POST"])
-    session.mount("https://", HTTPAdapter(max_retries=retry, pool_connections=30, pool_maxsize=30))
+    # Fetch from Dhan (parallel, globally rate limited)
+    workers = args.workers
+    set_rate_limit(args.rps)
+    session = make_session(pool=workers, retries=8, backoff_factor=1.0)
+    eta = len(jobs) / args.rps / 60
+    print(f"  Rate limit {args.rps} req/s -> ETA ~{eta:.0f} min")
 
     results = []
     lock = threading.Lock()
     count = 0
 
-    print("Fetching prices from Dhan API...")
-    with ThreadPoolExecutor(max_workers=30) as executor:
+    print(f"Fetching prices from Dhan API ({workers} workers @ {args.rps} req/s)...")
+    with ThreadPoolExecutor(max_workers=workers) as executor:
         future_map = {
-            executor.submit(fetch_one, session, *job, CHECK_DATE): job
+            executor.submit(fetch_one, session, *job, CHECK_DATE, FETCH_FROM, FETCH_TO): job
             for job in jobs
         }
         for future in as_completed(future_map):
@@ -134,7 +151,27 @@ def main():
             if count % 500 == 0:
                 print(f"  {count}/{len(jobs)} done, {len(results)} fetched...")
 
-    print(f"  Fetched {len(results)} Dhan prices.")
+    all_df = pd.DataFrame(results)
+    status_counts = all_df['status'].value_counts()
+    print(f"\n  Fetch outcomes across {len(all_df)} jobs:")
+    for st, n in status_counts.items():
+        print(f"    {st:<20} {n}")
+
+    # Transport failures make the comparison unsafe: a stock that failed on its
+    # own exchange gets compared cross-exchange (or not at all), and a false
+    # corporate-action flag costs that stock its entire stored history.
+    failures = int(all_df['status'].str.startswith(('http_', 'exc_')).sum())
+    if failures:
+        fail_pct = failures / len(all_df) * 100
+        print(f"\n  WARNING: {failures} jobs ({fail_pct:.1f}%) failed in transport.")
+        if fail_pct > 1.0:
+            sys.exit(
+                "Too many failed fetches to classify corporate actions safely.\n"
+                f"Re-run with fewer workers (currently {workers}), e.g. --workers 6."
+            )
+
+    results = [r for r in results if r.get('dhan_close') is not None]
+    print(f"  Usable prices: {len(results)}")
 
     if not results:
         print("No data fetched from Dhan. Check token / network.")
@@ -149,10 +186,27 @@ def main():
     comp = stored.merge(dhan_nse[['isin', 'dhan_nse']], on='isin', how='left')
     comp = comp.merge(dhan_bse[['isin', 'dhan_bse']], on='isin', how='left')
 
-    # Use NSE if available, else BSE
-    comp['dhan_close'] = comp['dhan_nse'].combine_first(comp['dhan_bse'])
-    comp['pct_diff']   = ((comp['dhan_close'] - comp['stored_close']) / comp['stored_close']).abs() * 100
-    comp['flagged']    = comp['pct_diff'] > (THRESHOLD * 100)
+    # Compare like with like: a stored NSE close must be checked against Dhan's
+    # NSE close.  The previous NSE-preferred combine_first compared stored-NSE
+    # against BSE whenever the NSE fetch failed (e.g. a rate-limited 429, which
+    # fetch_one swallows), turning a normal 0.1-2% NSE/BSE spread into a fake
+    # corporate action — and a false flag makes the updater drop that stock's
+    # entire stored history.
+    same_exch = comp['dhan_nse'].where(comp['exchange'] == 'NSE', comp['dhan_bse'])
+    cross_exch = comp['dhan_nse'].combine_first(comp['dhan_bse'])
+
+    comp['dhan_close']     = same_exch.combine_first(cross_exch)
+    comp['cross_exchange'] = same_exch.isna() & cross_exch.notna()
+    comp['pct_diff']       = ((comp['dhan_close'] - comp['stored_close']) / comp['stored_close']).abs() * 100
+
+    # Same-exchange comparisons use the tight threshold. Where we had to fall
+    # back across exchanges, only a move far larger than any plausible NSE/BSE
+    # spread counts — real corporate actions here are >=13%, noise is <3%.
+    comp['flagged'] = np.where(
+        comp['cross_exchange'],
+        comp['pct_diff'] > (CROSS_EXCH_TOL * 100),
+        comp['pct_diff'] > (THRESHOLD * 100),
+    )
 
     # Save full comparison
     OUT_CSV.parent.mkdir(exist_ok=True)

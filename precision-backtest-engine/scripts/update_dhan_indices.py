@@ -2,18 +2,14 @@
 Incremental updater for indices_data.parquet.
 Fetches only the missing date range from Dhan API and appends to existing data.
 """
-import requests
+import argparse
 import pandas as pd
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
-REPO_ROOT = Path(__file__).parent.parent
-
-CLIENT_ID   = "1109467957"
-ACCESS_TOKEN = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.eyJpc3MiOiJkaGFuIiwicGFydG5lcklkIjoiIiwiZXhwIjoxNzc4NjY4NDgwLCJpYXQiOjE3Nzg1ODIwODAsInRva2VuQ29uc3VtZXJUeXBlIjoiU0VMRiIsIndlYmhvb2tVcmwiOiIiLCJkaGFuQ2xpZW50SWQiOiIxMTA5NDY3OTU3In0.EnORSNqpzewl8XfMMAfoS5dQub8Hf9zgn-mNb_7oPwygdJnET2qEknxOShxglLVJ8bDSxFgq9S5retWwPxR7KA"
+from dhan_config import (HEADERS, REPO_ROOT, URL, make_session, preflight,
+                         require_credentials)
 
 INDICES = {
     'NIFTY 50':          '13',
@@ -27,17 +23,15 @@ INDICES = {
     'NIFTY SMALLCAP 250':'3',
 }
 
-FROM_DATE = "2026-03-06"
-TO_DATE   = "2026-05-13"
-OUT_PATH  = REPO_ROOT / "database/indices_data.parquet"
+OUT_PATH = REPO_ROOT / "database/indices_data.parquet"
 
-URL = "https://api.dhan.co/v2/charts/historical"
-HEADERS = {
-    "client-id": CLIENT_ID,
-    "access-token": ACCESS_TOKEN,
-    "Accept": "application/json",
-    "Content-Type": "application/json",
-}
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--from-date", required=True, help="YYYY-MM-DD (inclusive)")
+    p.add_argument("--to-date",   required=True, help="YYYY-MM-DD (inclusive)")
+    return p.parse_args()
+
 
 def fetch_one(session, idx_name, sec_id, from_date, to_date):
     payload = {
@@ -80,21 +74,21 @@ def fetch_one(session, idx_name, sec_id, from_date, to_date):
 
 
 def main():
-    session = requests.Session()
-    retry = Retry(total=5, backoff_factor=1,
-                  status_forcelist=[429, 500, 502, 503, 504],
-                  allowed_methods=["POST"])
-    adapter = HTTPAdapter(max_retries=retry)
-    session.mount("https://", adapter)
+    args = parse_args()
+    from_date, to_date = args.from_date, args.to_date
 
-    print(f"Fetching {len(INDICES)} indices from {FROM_DATE} to {TO_DATE}...")
+    require_credentials()
+    preflight()
+    session = make_session(pool=9)
+
+    print(f"Fetching {len(INDICES)} indices from {from_date} to {to_date}...")
 
     all_records = []
     lock = threading.Lock()
 
     with ThreadPoolExecutor(max_workers=9) as executor:
         futures = {
-            executor.submit(fetch_one, session, name, sid, FROM_DATE, TO_DATE): name
+            executor.submit(fetch_one, session, name, sid, from_date, to_date): name
             for name, sid in INDICES.items()
         }
         for future in as_completed(futures):
